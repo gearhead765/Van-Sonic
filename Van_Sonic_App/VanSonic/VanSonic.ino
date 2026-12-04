@@ -33,7 +33,7 @@
       "C:\Users\<username>\AppData\Local\Temp\".
 
 *******************************************************************************************/
-const char* VERSION = "1.0.0b";
+const char* VERSION = "1.0.0c";
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -47,7 +47,7 @@ const char* VERSION = "1.0.0b";
 #include <esp_wifi.h>
 #include <esp_timer.h>
 
-#define DEBUG_SERIAL 1
+#define DEBUG_SERIAL 0
 #if DEBUG_SERIAL
   #define DBG_PRINT(...) Serial.print(__VA_ARGS__)
   #define DBG_PRINTLN(...) Serial.println(__VA_ARGS__)
@@ -115,7 +115,7 @@ float obstacleThresholdMm = 50.8f;  // 2" warning distance
 unsigned long bootStart = 0;  // if non-zero, will restart when bootStart + bootDelay = now
 const unsigned long bootDelay = 5000;
 unsigned long lastPushTime = 0;      // sensor data ESP-NOW push
-const unsigned long ESPDelay = 100;
+const unsigned long ESPDelay = 200;  // 5Hz ESP-NOW updates
 
 // Webserver pieces
 AsyncWebServer server(80);
@@ -178,6 +178,9 @@ struct EspNowSendState {
 
 EspNowSendState sendState;
 bool sendPending = false;
+unsigned long sendPendingSince = 0;
+volatile uint8_t espNowFails = 0;
+volatile bool hasEverSucceeded = false;
 
 // Read the latest distance value from the serial interface
 // Process everything in the serial buffer returning only the most recent reading
@@ -216,15 +219,13 @@ bool updateSensorData() {
         + distanceOffset) * 10.0f) / 10.0f;
     int64_t now = esp_timer_get_time();
 
-    if (readingsMutex != nullptr && xSemaphoreTake(readingsMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-      lastSuccessfulReading.distance = newestDist;
-      lastSuccessfulReading.units = distanceUnits;
-      lastSuccessfulReading.receivedAt = now;
-      lastSuccessfulReading.received = true;
-      xSemaphoreGive(readingsMutex);
-    }
+    portENTER_CRITICAL(&readingsMutex);
+    lastSuccessfulReading.distance = newestDist;
+    lastSuccessfulReading.units = distanceUnits;
+    lastSuccessfulReading.receivedAt = now;
+    lastSuccessfulReading.received = true;
+    portEXIT_CRITICAL(&readingsMutex);
   }
-
   return received;
 }
 
@@ -303,6 +304,10 @@ void completeEspNowSend(bool success) {
   if (success) {
     sendState.succeeded = true;
     sendState.succeededAt = esp_timer_get_time();
+    espNowFails = 0;
+    hasEverSucceeded = true;
+  } else {
+    if (espNowFails < 255) espNowFails++;
   }
   sendPending = false;
   lastSendSuccess = success;
@@ -310,15 +315,9 @@ void completeEspNowSend(bool success) {
   portEXIT_CRITICAL(&readingsMutex);
 }
 
-// ESP-NOW send status callback
+// ESP-NOW send status callback (keep free of Serial prints inside Core 0 Wi-Fi task)
 void onEspNowSend(const wifi_tx_info_t *info, esp_now_send_status_t status) {
-  bool success = status == ESP_NOW_SEND_SUCCESS;
-  completeEspNowSend(success);
-  if (success) {
-    DBG_PRINTLN("ESP-NOW: Send successful");
-  } else {
-    DBG_PRINTLN("ESP-NOW: Send failed");
-  }
+  completeEspNowSend(status == ESP_NOW_SEND_SUCCESS);
 }
 
 // Parse MAC address string (format: "AA:BB:CC:DD:EE:FF")
@@ -354,7 +353,7 @@ void initEspNow() {
     esp_now_peer_info_t peerInfo = {};
     memcpy(peerInfo.peer_addr, receiverMacAddress, 6);
     peerInfo.channel = 0;
-    peerInfo.ifidx = WIFI_IF_AP;
+    peerInfo.ifidx = WIFI_IF_STA;
     peerInfo.encrypt = false;
     
     if (esp_now_add_peer(&peerInfo) != ESP_OK) {
@@ -717,12 +716,14 @@ void setup() {
     receiverMacStr = newMacStr;
     memcpy(receiverMacAddress, tempMac, 6);
     preferences.putString("receiverMac", receiverMacStr);
+    hasEverSucceeded = false;
+    espNowFails = 0;
 
     // Add new peer
     esp_now_peer_info_t peerInfo = {};
     memcpy(peerInfo.peer_addr, receiverMacAddress, 6);
     peerInfo.channel = 0;
-    peerInfo.ifidx = WIFI_IF_AP;
+    peerInfo.ifidx = WIFI_IF_STA;
     peerInfo.encrypt = false;
 
     if (esp_now_add_peer(&peerInfo) != ESP_OK) {
@@ -842,7 +843,24 @@ void loop() {
   
   portENTER_CRITICAL(&readingsMutex);
   bool pending = sendPending;
+  unsigned long pendingSince = sendPendingSince;
   portEXIT_CRITICAL(&readingsMutex);
+
+  // Clear stuck pending flag if Wi-Fi driver dropped a TX callback (> 500ms)
+  if (pending && (millis() - pendingSince > 500)) {
+    completeEspNowSend(false);
+    pending = false;
+  }
+
+  // Boot-loop-proof ESP-NOW watchdog
+  if (receiverMacStr.length() > 0 && hasValidSavedWifiCredentials()
+      && hasEverSucceeded && espNowFails >= 10
+      && millis() > 120000 && !apConnected) {
+    Serial.println("ESP-NOW radio stalled after 10 consecutive failures; restarting...");
+    delay(100);
+    ESP.restart();
+  }
+
   if (!pending && (millis() - lastPushTime) >= ESPDelay) {
     lastPushTime = millis();
     
@@ -859,6 +877,7 @@ void loop() {
       
       portENTER_CRITICAL(&readingsMutex);
       sendPending = true;
+      sendPendingSince = millis();
       portEXIT_CRITICAL(&readingsMutex);
       esp_err_t result = esp_now_send(receiverMacAddress, (uint8_t *)&msg, sizeof(msg));
       if (result != ESP_OK) {

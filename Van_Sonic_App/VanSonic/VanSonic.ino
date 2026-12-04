@@ -58,6 +58,33 @@ const char* VERSION = "1.0.0b";
   #define DBG_PRINTF(...) do {} while (0)
 #endif
 
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+#include <driver/temperature_sensor.h>
+temperature_sensor_handle_t chipTemperatureSensor = nullptr;
+
+void initChipTemperature() {
+  temperature_sensor_config_t config = TEMPERATURE_SENSOR_CONFIG_DEFAULT(-10, 80);
+  esp_err_t result = temperature_sensor_install(&config, &chipTemperatureSensor);
+  if (result == ESP_OK) {
+    result = temperature_sensor_enable(chipTemperatureSensor);
+    if (result != ESP_OK) {
+      temperature_sensor_uninstall(chipTemperatureSensor);
+      chipTemperatureSensor = nullptr;
+    }
+  }
+  if (result != ESP_OK) Serial.printf("Chip temperature sensor initialization failed: %s\n", esp_err_to_name(result));
+}
+
+float readChipTemperature() {
+  float celsius = NAN;
+  if (chipTemperatureSensor && temperature_sensor_get_celsius(chipTemperatureSensor, &celsius) != ESP_OK) return NAN;
+  return celsius;
+}
+#else
+void initChipTemperature() {}
+float readChipTemperature() { return temperatureRead(); }
+#endif
+
 // Comment out to show plain text passwords in serial monitor
 #define HIDE_PASSWORDS
 
@@ -153,7 +180,7 @@ EspNowSendState sendState;
 bool sendPending = false;
 
 // Read the latest distance value from the serial interface
-// Process everyting in the serial buffer returning only the most recent reading
+// Process everything in the serial buffer returning only the most recent reading
 //   Each measurement frame consists of 4 bytes:
 //     • Byte 0 (0xFF): Header/Start byte.
 //     • Byte 1 (High Byte): Upper 8 bits of the distance value.
@@ -175,13 +202,6 @@ bool updateSensorData() {
     uint8_t checksum = (uint8_t)(frame[0] + frame[1] + frame[2]);
     if (frame[0] == HEADER_BYTE && checksum == frame[3]) {
       latestDistance = (frame[1] << 8) | frame[2];
-      portENTER_CRITICAL(&readingsMutex);
-      lastSuccessfulReading.distance = roundf((latestDistance / MILLIMETERS_PER_UNIT[distanceUnits]
-          + distanceOffset) * 10.0f) / 10.0f;
-      lastSuccessfulReading.units = distanceUnits;
-      lastSuccessfulReading.receivedAt = esp_timer_get_time();
-      lastSuccessfulReading.received = true;
-      portEXIT_CRITICAL(&readingsMutex);
       received = true;
       frameLength = 0;
     } else {
@@ -189,6 +209,22 @@ bool updateSensorData() {
       frameLength = sizeof(frame) - 1;
     }
   }
+
+  // Only compute and lock ONCE per poll using the newest valid frame
+  if (received) {
+    float newestDist = roundf((latestDistance / MILLIMETERS_PER_UNIT[distanceUnits]
+        + distanceOffset) * 10.0f) / 10.0f;
+    int64_t now = esp_timer_get_time();
+
+    if (readingsMutex != nullptr && xSemaphoreTake(readingsMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+      lastSuccessfulReading.distance = newestDist;
+      lastSuccessfulReading.units = distanceUnits;
+      lastSuccessfulReading.receivedAt = now;
+      lastSuccessfulReading.received = true;
+      xSemaphoreGive(readingsMutex);
+    }
+  }
+
   return received;
 }
 
@@ -362,6 +398,7 @@ void WiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
 //####################################  BEGIN SETUP  ##################################
 void setup() {
   Serial.begin(115200);  // USB CDC for debugging and logging
+  initChipTemperature();
   
   // Initialize A02YYUW ultrasonic distance sensor on Serial1
   Serial1.begin(9600, SERIAL_8N1, RX_PIN, TX_PIN);
@@ -442,6 +479,7 @@ void setup() {
   // start our SoftAP with one allowed connection
   WiFi.onEvent(WiFiEvent);
   WiFi.mode(WIFI_AP_STA);
+  esp_wifi_set_ps(WIFI_PS_NONE);
   esp_err_t apBandwidthResult = esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW20);
   esp_err_t staBandwidthResult = esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW20);
   if (apBandwidthResult != ESP_OK || staBandwidthResult != ESP_OK) {
@@ -535,6 +573,9 @@ void setup() {
     data["units"] = DISTANCE_UNIT_NAMES[distanceUnits];
     data["receiver_mac"] = receiverMacStr;
     data["wifi_channel"] = WiFi.channel();
+    float chipTemperature = readChipTemperature();
+    if (isfinite(chipTemperature)) data["chip_temperature_c"] = (double)chipTemperature;
+    else data["chip_temperature_c"] = nullptr;
     data["wifi_state"] = wifiStatusText;
     data["localIP"] = localIP;
     data["wsid"] = wsid;

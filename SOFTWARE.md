@@ -6,7 +6,7 @@ This is an ESP32 application to read sensor data from an ultrasonic rangefinder 
 
 The `/setup` page allows configuration of the access point, Wi-Fi network, ESP-NOW listener, sensor calibration, and firmware updates.
 
-On the Network tab, scan for your router, select its SSID, enter its WPA password (8-63 characters), and choose DHCP or static addressing. Apply saves the settings and starts connecting without a reboot. The Status tab shows the saved network, local IP, connection state, and current channel. The setup AP stays available while the station reconnects automatically, with another attempt every 10 seconds while disconnected.
+On the Network tab, scan for your router, select its SSID, enter its WPA password (8-63 characters), and choose DHCP or static addressing. Apply saves the settings and starts connecting without a reboot. The Status tab shows the saved network, local IP, connection state, current channel, and ESP32 chip temperature in Celsius and Fahrenheit, refreshed every 2 seconds. This is the internal chip temperature, not ambient temperature. The ESP32-S3 sensor is configured for -10 to 80 °C; out-of-range or failed readings show as unavailable. The setup AP stays available while the station reconnects automatically, with another attempt every 10 seconds while disconnected.
 
 Connect `Van_Sonic` and `Van_Level` to the same 2.4 GHz access point/channel. ESP-NOW follows the current WiFi channel automatically. A shared SSID alone does not ensure matching channels on mesh or multi-AP networks. Keep the receiver MAC set to the STA MAC shown by Van_Level. Without a router connection, automatic channel alignment between the devices is not guaranteed.
 
